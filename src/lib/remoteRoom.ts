@@ -1,137 +1,276 @@
 import { isSupabaseConfigured, supabase } from './supabase';
-import type { CapturedPhoto, RoomParticipant, RoomState, SharedRoomDesign } from '../types';
+import type { CapturedPhoto, SharedRoomDesign } from '../types';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 
-export type RoomEvent =
-  | { type: 'state-sync'; state: RoomState }
-  | { type: 'participant-join'; participant: RoomParticipant }
-  | { type: 'participant-update'; participantId: string; patch: Partial<RoomParticipant> }
-  | { type: 'countdown-start'; targetAt: number; countdownSeconds: 3 | 5 | 10; photoCount: 2 | 4 }
-  | { type: 'shot-captured'; shot: CapturedPhoto }
+export interface PresencePeer {
+  id: string;
+  name: string;
+  role: 'host' | 'guest';
+  cameraReady: boolean;
+  ready: boolean;
+  audioEnabled: boolean;
+  joinedAt: string;
+}
+
+export type RoomSignalMessage =
+  | { type: 'peer-hello'; peer: PresencePeer }
+  | { type: 'peer-status'; peerId: string; patch: Partial<PresencePeer> }
+  | { type: 'peer-leave'; peerId: string }
+  | { type: 'webrtc-offer'; fromId: string; toId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-answer'; fromId: string; toId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-ice'; fromId: string; toId: string; candidate: RTCIceCandidateInit }
+  | { type: 'webrtc-restart'; fromId: string; toId: string }
+  | { type: 'clock-ping'; fromId: string; sentAt: number; pingId: string }
+  | { type: 'clock-pong'; fromId: string; toId: string; pingId: string; origSentAt: number; responderNow: number }
+  | {
+      type: 'capture-schedule';
+      initiatorId: string;
+      roundId: string;
+      /** Target capture time in initiator's Date.now() ms */
+      firstCaptureAt: number;
+      countdownSeconds: 3 | 5 | 10;
+      photoCount: 2 | 4;
+      intervalMs: number;
+    }
+  | { type: 'shot-captured'; roundId: string; shot: CapturedPhoto }
   | { type: 'filter-change'; filterId: string }
   | { type: 'template-change'; templateId: string; photoCount: 2 | 4 }
   | { type: 'shared-design-sync'; sharedDesign: SharedRoomDesign }
   | { type: 'room-reset' };
 
-const ROOM_STORAGE_PREFIX = 'snaptogether_room_';
+interface Envelope {
+  msgId: string;
+  senderId: string;
+  payload: RoomSignalMessage;
+}
 
 export function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
   for (let i = 0; i < 6; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
+    code += chars[bytes[i] % chars.length];
   }
   return code;
 }
 
 export function createClientId(): string {
-  return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const rnd = new Uint8Array(4);
+  crypto.getRandomValues(rnd);
+  const hex = Array.from(rnd)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `p_${Date.now().toString(36)}_${hex}`;
 }
 
 /**
- * Dual-mode room transport bridge:
- * - Uses Supabase Realtime Broadcast + Postgres room snapshots when env keys are configured.
- * - Falls back seamlessly to BroadcastChannel + localStorage so multi-tab testing works immediately.
+ * Signaling & Presence bridge for WebRTC Remote Booth.
+ *
+ * Key guarantees:
+ * 1. `connect()` resolves ONLY after Supabase Realtime reports `SUBSCRIBED`
+ *    so WebRTC offers / ICE candidates are never dropped prematurely.
+ * 2. Deduplicates envelopes received across Supabase Realtime + BroadcastChannel.
+ * 3. Uses Supabase Realtime Presence (plus BroadcastChannel hello/leave fallback)
+ *    to track exact live membership in the room.
+ * 4. WebRTC handles ALL continuous video streaming — this bridge strictly sends
+ *    lightweight JSON signaling, presence, clock pings, and final captured stills.
  */
 export class RemoteRoomBridge {
-  private code: string;
-  private onEvent: (event: RoomEvent) => void;
-  private channel: BroadcastChannel | null = null;
-  private sbChannel: RealtimeChannel | null = null;
+  public readonly code: string;
+  public readonly clientId: string;
   public readonly transport: 'supabase' | 'local-demo';
 
-  constructor(code: string, onEvent: (event: RoomEvent) => void) {
+  private onMessage: (msg: RoomSignalMessage, senderId: string) => void;
+  private onPresenceChange?: (peers: PresencePeer[]) => void;
+  private sbChannel: RealtimeChannel | null = null;
+  private bcChannel: BroadcastChannel | null = null;
+  private seenIds = new Set<string>();
+  private connected = false;
+
+  constructor(
+    code: string,
+    clientId: string,
+    onMessage: (msg: RoomSignalMessage, senderId: string) => void,
+    onPresenceChange?: (peers: PresencePeer[]) => void
+  ) {
     this.code = code.toUpperCase();
-    this.onEvent = onEvent;
+    this.clientId = clientId;
+    this.onMessage = onMessage;
+    this.onPresenceChange = onPresenceChange;
     this.transport = isSupabaseConfigured && supabase ? 'supabase' : 'local-demo';
   }
 
-  async connect(): Promise<void> {
-    if (this.transport === 'supabase' && supabase) {
-      const ch = supabase.channel(`snaptogether:room:${this.code}`, {
-        config: { broadcast: { self: false } },
-      });
-      ch.on('broadcast', { event: 'room-event' }, (payload) => {
-        if (payload?.payload) {
-          this.onEvent(payload.payload as RoomEvent);
-        }
-      });
-      await ch.subscribe();
-      this.sbChannel = ch;
+  private handleEnvelope(env: Envelope) {
+    if (!env || !env.msgId || env.senderId === this.clientId) return;
+    if (this.seenIds.has(env.msgId)) return;
+    this.seenIds.add(env.msgId);
+    if (this.seenIds.size > 400) {
+      const first = this.seenIds.values().next().value;
+      if (first) this.seenIds.delete(first);
     }
-
-    // Always also listen to BroadcastChannel so same-browser tabs stay ultra fast
-    if (typeof BroadcastChannel !== 'undefined') {
-      this.channel = new BroadcastChannel(`snaptogether_room_${this.code}`);
-      this.channel.onmessage = (msg) => {
-        if (msg.data) this.onEvent(msg.data as RoomEvent);
-      };
-    }
+    this.onMessage(env.payload, env.senderId);
   }
 
-  async broadcast(event: RoomEvent): Promise<void> {
-    if (this.transport === 'supabase' && this.sbChannel) {
-      await this.sbChannel.send({
-        type: 'broadcast',
-        event: 'room-event',
-        payload: event,
-      });
-    }
-    if (this.channel) {
-      this.channel.postMessage(event);
-    }
-  }
-
-  async saveSnapshot(state: RoomState): Promise<void> {
-    try {
-      // Save compact snapshot (strip full high-res preview images for localStorage quota safety)
-      const compact: RoomState = {
-        ...state,
-        participants: state.participants.map((p) => ({ ...p, previewDataUrl: undefined })),
-        shots: state.shots.slice(-8),
-      };
-      localStorage.setItem(`${ROOM_STORAGE_PREFIX}${this.code}`, JSON.stringify(compact));
-    } catch {
-      // ignore quota error when storing large shots locally
-    }
-
-    if (this.transport === 'supabase' && supabase) {
-      try {
-        await supabase.from('rooms').upsert({
-          code: this.code,
-          host_id: state.hostId,
-          host_name: state.hostName,
-          template_id: state.templateId,
-          photo_count: state.photoCount,
-          status: state.status,
-          shared_filter_id: state.sharedFilterId,
-          shared_design: state.sharedDesign,
-          updated_at: new Date().toISOString(),
-        });
-      } catch {
-        // non-fatal
+  private readPresenceList(channel: RealtimeChannel): PresencePeer[] {
+    const state = channel.presenceState<PresencePeer>();
+    const list: PresencePeer[] = [];
+    for (const key of Object.keys(state)) {
+      const entries = state[key];
+      if (Array.isArray(entries) && entries.length > 0) {
+        const latest = entries[entries.length - 1];
+        if (latest?.id) list.push(latest);
       }
     }
+    return list;
   }
 
-  static loadLocalSnapshot(code: string): RoomState | null {
+  async connect(initialPeer: PresencePeer): Promise<void> {
+    if (this.connected) return;
+
+    // 1. Always open BroadcastChannel for ultra-fast same-browser multi-tab testing
+    if (typeof BroadcastChannel !== 'undefined') {
+      this.bcChannel = new BroadcastChannel(`snaptogether_rtc_${this.code}`);
+      this.bcChannel.onmessage = (ev) => {
+        if (ev.data) this.handleEnvelope(ev.data as Envelope);
+      };
+    }
+
+    // 2. Connect Supabase Realtime signaling + Presence channel and AWAIT SUBSCRIBED
+    if (this.transport === 'supabase' && supabase) {
+      const ch = supabase.channel(`snaptogether:rtc:${this.code}`, {
+        config: {
+          broadcast: { self: false, ack: false },
+          presence: { key: this.clientId },
+        },
+      });
+
+      ch.on('broadcast', { event: 'signal' }, (event) => {
+        if (event?.payload) {
+          this.handleEnvelope(event.payload as Envelope);
+        }
+      });
+
+      ch.on('presence', { event: 'sync' }, () => {
+        this.onPresenceChange?.(this.readPresenceList(ch));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const timeout = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error('Signaling channel subscription timed out'));
+          }
+        }, 12000);
+
+        ch.subscribe((status) => {
+          if (status === 'SUBSCRIBED' && !settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            resolve();
+          } else if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            reject(new Error(`Realtime channel error: ${status}`));
+          }
+        });
+      });
+
+      this.sbChannel = ch;
+      await ch.track(initialPeer).catch(() => undefined);
+    }
+
+    this.connected = true;
+
+    // Announce presence over BroadcastChannel too
+    await this.send({ type: 'peer-hello', peer: initialPeer });
+  }
+
+  async trackPresence(peer: PresencePeer): Promise<void> {
+    if (this.sbChannel) {
+      await this.sbChannel.track(peer).catch(() => undefined);
+    }
+    await this.send({
+      type: 'peer-status',
+      peerId: peer.id,
+      patch: peer,
+    });
+  }
+
+  async send(payload: RoomSignalMessage): Promise<void> {
+    const env: Envelope = {
+      msgId: `${this.clientId}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      senderId: this.clientId,
+      payload,
+    };
+
+    const tasks: Promise<unknown>[] = [];
+
+    if (this.sbChannel) {
+      tasks.push(
+        this.sbChannel
+          .send({
+            type: 'broadcast',
+            event: 'signal',
+            payload: env,
+          })
+          .catch(() => undefined)
+      );
+    }
+
+    if (this.bcChannel) {
+      try {
+        this.bcChannel.postMessage(env);
+      } catch {
+        // ignore closed channel
+      }
+    }
+
+    await Promise.all(tasks);
+  }
+
+  async saveRoomMeta(meta: {
+    hostId: string;
+    hostName: string;
+    templateId: string;
+    photoCount: 2 | 4;
+    sharedFilterId: string;
+    sharedDesign?: SharedRoomDesign;
+    status: string;
+  }): Promise<void> {
+    if (this.transport !== 'supabase' || !supabase) return;
     try {
-      const raw = localStorage.getItem(`${ROOM_STORAGE_PREFIX}${code.toUpperCase()}`);
-      if (!raw) return null;
-      return JSON.parse(raw) as RoomState;
+      await supabase.from('rooms').upsert({
+        code: this.code,
+        host_id: meta.hostId,
+        host_name: meta.hostName,
+        template_id: meta.templateId,
+        photo_count: meta.photoCount,
+        shared_filter_id: meta.sharedFilterId,
+        shared_design: meta.sharedDesign ?? {},
+        status: meta.status,
+        updated_at: new Date().toISOString(),
+      });
     } catch {
-      return null;
+      // non-fatal metadata write
     }
   }
 
-  disconnect(): void {
+  async disconnect(): Promise<void> {
+    if (this.connected) {
+      await this.send({ type: 'peer-leave', peerId: this.clientId }).catch(() => undefined);
+    }
+    this.connected = false;
     if (this.sbChannel && supabase) {
-      supabase.removeChannel(this.sbChannel);
+      await this.sbChannel.untrack().catch(() => undefined);
+      await supabase.removeChannel(this.sbChannel).catch(() => undefined);
       this.sbChannel = null;
     }
-    if (this.channel) {
-      this.channel.close();
-      this.channel = null;
+    if (this.bcChannel) {
+      this.bcChannel.close();
+      this.bcChannel = null;
     }
+    this.seenIds.clear();
   }
 }
