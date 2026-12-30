@@ -116,6 +116,17 @@ export const BoothPage: React.FC = () => {
     return () => stopCamera();
   }, [facingMode, startCamera, stopCamera]);
 
+  // Always ensure the active MediaStream is attached once <video> is mounted/ready
+  useEffect(() => {
+    const v = videoRef.current;
+    const stream = streamRef.current;
+    if (!v || !stream) return;
+    if (v.srcObject !== stream) {
+      v.srcObject = stream;
+    }
+    v.play().catch(() => undefined);
+  }, [cameraState, facingMode]);
+
   // Periodically sample a tiny unfiltered frame for live filter carousel thumbnails
   useEffect(() => {
     if (cameraState !== 'ready') return;
@@ -381,19 +392,26 @@ export const BoothPage: React.FC = () => {
                 : 'max-w-[680px] aspect-[4/3]'
             }`}
           >
-            {cameraState === 'ready' ? (
+            {/* Keep <video> always mounted so streamRef attaches reliably before cameraState becomes ready */}
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              autoPlay
+              onLoadedMetadata={(e) => {
+                e.currentTarget.play().catch(() => undefined);
+              }}
+              className={`h-full w-full object-cover transition-[filter,opacity] duration-200 ${
+                cameraState === 'ready' ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`}
+              style={{
+                transform: facingMode === 'user' ? 'scaleX(-1)' : undefined,
+                filter: cssFilter,
+              }}
+            />
+
+            {cameraState === 'ready' && (
               <>
-                <video
-                  ref={videoRef}
-                  playsInline
-                  muted
-                  autoPlay
-                  className="h-full w-full object-cover transition-[filter] duration-150"
-                  style={{
-                    transform: facingMode === 'user' ? 'scaleX(-1)' : undefined,
-                    filter: cssFilter,
-                  }}
-                />
                 {/* Live overlay approximation matching Canvas output */}
                 {liveOverlay.tintBg && (
                   <div
@@ -430,13 +448,17 @@ export const BoothPage: React.FC = () => {
                   />
                 )}
               </>
-            ) : cameraState === 'starting' ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            )}
+
+            {cameraState === 'starting' && (
+              <div className="absolute inset-0 flex h-full flex-col items-center justify-center gap-3 bg-charcoal-900/90 p-6 text-center">
                 <div className="h-10 w-10 animate-spin rounded-full border-2 border-blush-300 border-t-transparent" />
                 <p className="text-sm font-medium text-cream-200/80">Opening studio camera…</p>
               </div>
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-4 bg-gradient-to-b from-charcoal-800 to-charcoal-900 p-8 text-center">
+            )}
+
+            {cameraState === 'error' && (
+              <div className="absolute inset-0 flex h-full flex-col items-center justify-center gap-4 bg-gradient-to-b from-charcoal-800 to-charcoal-900 p-8 text-center">
                 <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-blush-300">
                   <Camera className="h-7 w-7" />
                 </div>

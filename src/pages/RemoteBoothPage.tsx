@@ -137,6 +137,17 @@ export const RemoteBoothPage: React.FC = () => {
     return () => stopCamera();
   }, [room?.code, startCamera, stopCamera]);
 
+  // Always ensure the active MediaStream is attached once <video> is mounted/ready
+  useEffect(() => {
+    const v = videoRef.current;
+    const stream = streamRef.current;
+    if (!v || !stream) return;
+    if (v.srcObject !== stream) {
+      v.srcObject = stream;
+    }
+    v.play().catch(() => undefined);
+  }, [cameraReady, room?.code]);
+
   const captureOwnFrame = useCallback(
     (ownerRole: 'host' | 'guest', slotIndex: number): CapturedPhoto => {
       const v = videoRef.current;
@@ -671,17 +682,22 @@ export const RemoteBoothPage: React.FC = () => {
         <div className="grid gap-4 md:grid-cols-2">
           {/* Local Camera */}
           <div className="relative aspect-[3/4] max-h-[460px] w-full overflow-hidden rounded-3xl bg-black ring-1 ring-white/10">
-            {cameraReady ? (
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                autoPlay
-                className="h-full w-full object-cover"
-                style={{ transform: 'scaleX(-1)', filter: cssFilter }}
-              />
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            {/* Keep <video> always mounted so streamRef attaches reliably */}
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              autoPlay
+              onLoadedMetadata={(e) => {
+                e.currentTarget.play().catch(() => undefined);
+              }}
+              className={`h-full w-full object-cover transition-opacity duration-200 ${
+                cameraReady ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`}
+              style={{ transform: 'scaleX(-1)', filter: cssFilter }}
+            />
+            {!cameraReady && (
+              <div className="absolute inset-0 flex h-full flex-col items-center justify-center gap-3 bg-charcoal-900/90 p-6 text-center">
                 <img
                   src={SAMPLE_IMAGES[1].src}
                   alt="Fallback studio preview"
